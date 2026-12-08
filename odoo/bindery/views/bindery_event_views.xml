@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="bindery_event_view_tree" model="ir.ui.view">
+        <field name="name">bindery.event.tree</field>
+        <field name="model">bindery.event</field>
+        <field name="arch" type="xml">
+            <tree create="0" decoration-danger="state == 'failed'" decoration-muted="state == 'skipped'" decoration-info="state in ('pending', 'processing')">
+                <field name="create_date"/>
+                <field name="backend_id"/>
+                <field name="direction"/>
+                <field name="action"/>
+                <field name="res_model"/>
+                <field name="res_id"/>
+                <field name="remote_model"/>
+                <field name="remote_id"/>
+                <field name="attempts" optional="hide"/>
+                <field name="state" widget="badge"/>
+            </tree>
+        </field>
+    </record>
+
+    <record id="bindery_event_view_form" model="ir.ui.view">
+        <field name="name">bindery.event.form</field>
+        <field name="model">bindery.event</field>
+        <field name="arch" type="xml">
+            <form create="0">
+                <header>
+                    <button name="action_requeue" type="object" string="Queue Again" invisible="state not in ('failed', 'skipped')"/>
+                    <field name="state" widget="statusbar" statusbar_visible="pending,processing,done"/>
+                </header>
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="backend_id"/>
+                            <field name="model_map_id"/>
+                            <field name="direction"/>
+                            <field name="action"/>
+                            <field name="changed_fields"/>
+                        </group>
+                        <group>
+                            <field name="res_model"/>
+                            <field name="res_id"/>
+                            <field name="remote_model"/>
+                            <field name="remote_id"/>
+                            <field name="attempts"/>
+                        </group>
+                        <group>
+                            <field name="create_date"/>
+                            <field name="notified_date"/>
+                            <field name="started_date"/>
+                            <field name="done_date"/>
+                        </group>
+                    </group>
+                    <group>
+                        <field name="message"/>
+                        <field name="payload" widget="ace" options="{'mode': 'javascript'}"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="bindery_event_view_search" model="ir.ui.view">
+        <field name="name">bindery.event.search</field>
+        <field name="model">bindery.event</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="res_model"/>
+                <field name="remote_id"/>
+                <field name="backend_id"/>
+                <filter string="To Process" name="to_process" domain="[('state', 'in', ('pending', 'processing'))]"/>
+                <filter string="Failed" name="failed" domain="[('state', '=', 'failed')]"/>
+                <group expand="0" string="Group By">
+                    <filter string="State" name="group_state" context="{'group_by': 'state'}"/>
+                    <filter string="Odoo Model" name="group_res_model" context="{'group_by': 'res_model'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="bindery_event_action" model="ir.actions.act_window">
+        <field name="name">Events</field>
+        <field name="res_model">bindery.event</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+</odoo>

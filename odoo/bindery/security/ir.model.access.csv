@@ -1,0 +1,6 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_bindery_backend_system,bindery.backend system,model_bindery_backend,base.group_system,1,1,1,1
+access_bindery_model_map_system,bindery.model.map system,model_bindery_model_map,base.group_system,1,1,1,1
+access_bindery_field_map_system,bindery.field.map system,model_bindery_field_map,base.group_system,1,1,1,1
+access_bindery_binding_system,bindery.binding system,model_bindery_binding,base.group_system,1,1,1,1
+access_bindery_event_system,bindery.event system,model_bindery_event,base.group_system,1,1,1,1

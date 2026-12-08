@@ -1,0 +1,31 @@
+[project]
+name = "bindery-gate"
+version = "0.1.0"
+description = "Generic sync engine between Odoo and external systems"
+authors = [{ name = "Globalist Technology", email = "info@gb-technology.com" }]
+license = { text = "LGPL-3.0-only" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic-settings>=2.4",
+    "httpx>=0.27",
+    "celery[redis]>=5.4",
+    "redis>=5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

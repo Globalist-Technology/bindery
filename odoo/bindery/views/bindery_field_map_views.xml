@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="bindery_field_map_view_form" model="ir.ui.view">
+        <field name="name">bindery.field.map.form</field>
+        <field name="model">bindery.field.map</field>
+        <field name="arch" type="xml">
+            <form>
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="model_map_id"/>
+                            <field name="model_id" invisible="1"/>
+                            <field name="field_id" options="{'no_create': True}"/>
+                            <field name="field_type"/>
+                            <field name="relation" invisible="not relation"/>
+                        </group>
+                        <group>
+                            <field name="remote_field"/>
+                            <field name="direction"/>
+                            <field name="converter"/>
+                            <field name="is_key"/>
+                        </group>
+                    </group>
+                    <group>
+                        <field name="options" widget="ace" options="{'mode': 'javascript'}"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+</odoo>

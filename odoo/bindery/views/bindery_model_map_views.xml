@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="bindery_model_map_view_tree" model="ir.ui.view">
+        <field name="name">bindery.model.map.tree</field>
+        <field name="model">bindery.model.map</field>
+        <field name="arch" type="xml">
+            <tree>
+                <field name="sequence" widget="handle"/>
+                <field name="backend_id"/>
+                <field name="model_id"/>
+                <field name="remote_model"/>
+                <field name="direction"/>
+                <field name="active" widget="boolean_toggle"/>
+            </tree>
+        </field>
+    </record>
+
+    <record id="bindery_model_map_view_form" model="ir.ui.view">
+        <field name="name">bindery.model.map.form</field>
+        <field name="model">bindery.model.map</field>
+        <field name="arch" type="xml">
+            <form>
+                <sheet>
+                    <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger" invisible="active"/>
+                    <group>
+                        <group>
+                            <field name="backend_id"/>
+                            <field name="model_id" options="{'no_create': True}"/>
+                            <field name="model_name" invisible="1"/>
+                            <field name="remote_model"/>
+                            <field name="active" invisible="1"/>
+                        </group>
+                        <group>
+                            <field name="direction"/>
+                            <field name="sequence"/>
+                            <field name="sync_create"/>
+                            <field name="sync_write"/>
+                            <field name="sync_unlink"/>
+                        </group>
+                    </group>
+                    <group>
+                        <field name="domain" widget="domain" options="{'model': 'model_name'}" invisible="not model_name"/>
+                        <field name="trigger_field_ids" widget="many2many_tags" options="{'no_create': True}"/>
+                    </group>
+                    <notebook>
+                        <page string="Field Maps" name="field_maps">
+                            <field name="field_map_ids" context="{'default_model_map_id': id}">
+                                <tree editable="bottom">
+                                    <field name="sequence" widget="handle"/>
+                                    <field name="model_id" column_invisible="1"/>
+                                    <field name="field_id" options="{'no_create': True}"/>
+                                    <field name="field_type" optional="show"/>
+                                    <field name="remote_field"/>
+                                    <field name="direction"/>
+                                    <field name="converter"/>
+                                    <field name="options"/>
+                                    <field name="is_key"/>
+                                </tree>
+                            </field>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="bindery_model_map_action" model="ir.actions.act_window">
+        <field name="name">Model Maps</field>
+        <field name="res_model">bindery.model.map</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+</odoo>

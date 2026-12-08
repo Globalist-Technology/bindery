@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo noupdate="1">
+    <record id="ir_cron_bindery_notify_pending" model="ir.cron">
+        <field name="name">Bindery: notify pending events to the gate</field>
+        <field name="model_id" ref="model_bindery_event"/>
+        <field name="state">code</field>
+        <field name="code">model._cron_notify_pending()</field>
+        <field name="interval_number">2</field>
+        <field name="interval_type">minutes</field>
+        <field name="numbercall">-1</field>
+    </record>
+    <record id="ir_cron_bindery_cleanup" model="ir.cron">
+        <field name="name">Bindery: delete old processed events</field>
+        <field name="model_id" ref="model_bindery_event"/>
+        <field name="state">code</field>
+        <field name="code">model._cron_cleanup()</field>
+        <field name="interval_number">1</field>
+        <field name="interval_type">days</field>
+        <field name="numbercall">-1</field>
+    </record>
+</odoo>

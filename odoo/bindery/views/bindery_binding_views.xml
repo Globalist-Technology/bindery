@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="bindery_binding_view_tree" model="ir.ui.view">
+        <field name="name">bindery.binding.tree</field>
+        <field name="model">bindery.binding</field>
+        <field name="arch" type="xml">
+            <tree>
+                <field name="backend_id"/>
+                <field name="res_model"/>
+                <field name="res_id"/>
+                <field name="remote_model"/>
+                <field name="remote_id"/>
+                <field name="sync_date"/>
+                <button name="action_open_record" type="object" icon="fa-external-link" title="Open record"/>
+            </tree>
+        </field>
+    </record>
+
+    <record id="bindery_binding_view_search" model="ir.ui.view">
+        <field name="name">bindery.binding.search</field>
+        <field name="model">bindery.binding</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="remote_id"/>
+                <field name="res_model"/>
+                <field name="remote_model"/>
+                <field name="backend_id"/>
+                <group expand="0" string="Group By">
+                    <filter string="Backend" name="group_backend" context="{'group_by': 'backend_id'}"/>
+                    <filter string="Odoo Model" name="group_res_model" context="{'group_by': 'res_model'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="bindery_binding_action" model="ir.actions.act_window">
+        <field name="name">Bindings</field>
+        <field name="res_model">bindery.binding</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+</odoo>

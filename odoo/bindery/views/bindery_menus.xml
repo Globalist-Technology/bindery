@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <menuitem id="bindery_menu_root" name="Sync" groups="base.group_system" web_icon="base,static/description/settings.png" sequence="90"/>
+    <menuitem id="bindery_menu_events" name="Events" parent="bindery_menu_root" action="bindery_event_action" sequence="10"/>
+    <menuitem id="bindery_menu_bindings" name="Bindings" parent="bindery_menu_root" action="bindery_binding_action" sequence="20"/>
+    <menuitem id="bindery_menu_config" name="Configuration" parent="bindery_menu_root" sequence="90"/>
+    <menuitem id="bindery_menu_backends" name="Backends" parent="bindery_menu_config" action="bindery_backend_action" sequence="10"/>
+    <menuitem id="bindery_menu_model_maps" name="Model Maps" parent="bindery_menu_config" action="bindery_model_map_action" sequence="20"/>
+</odoo>
