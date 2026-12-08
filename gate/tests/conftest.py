@@ -1,6 +1,6 @@
 import pytest
 
-from fakes import FakeOdoo, make_settings
+from fakes import FakeOdoo, MemoryInbox, make_settings
 from bindery_gate.connectors.memory import MemoryConnector
 from bindery_gate.schemas import BackendConfig
 from bindery_gate.service import Gate
@@ -56,5 +56,10 @@ def connector():
 
 
 @pytest.fixture
-def gate(odoo, connector):
-    return Gate(odoo, make_settings(), connector_factory=lambda *args: connector)
+def inbox():
+    return MemoryInbox()
+
+
+@pytest.fixture
+def gate(odoo, connector, inbox):
+    return Gate(odoo, make_settings(), connector_factory=lambda *args: connector, inbox=inbox)

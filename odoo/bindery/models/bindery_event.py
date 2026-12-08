@@ -5,6 +5,7 @@ from datetime import timedelta
 import requests
 
 from odoo import api, fields, models
+from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
 
@@ -88,6 +89,10 @@ class BinderyEvent(models.Model):
         help='Values sent or received, as JSON.'
     )
     message = fields.Text()
+    inbox_ref = fields.Char(
+        string='Gate Inbox Ref',
+        help='Row of the gate inbox (bindery_inbox.id) the inbound change was received in.'
+    )
 
     # ------------------------------------------------------------------
     # Emission, called by the overrides on `base`
@@ -121,6 +126,7 @@ class BinderyEvent(models.Model):
         if not records:
             return
         pending = self.sudo().search([
+            ('direction', '=', 'outbound'),
             ('model_map_id', '=', model_map.id),
             ('res_id', 'in', records.ids),
             ('state', '=', 'pending'),
@@ -149,12 +155,14 @@ class BinderyEvent(models.Model):
         ])
         bound = {binding.res_id: binding.remote_id for binding in bindings}
         unsent = self.sudo().search([
+            ('direction', '=', 'outbound'),
             ('model_map_id', '=', model_map.id),
             ('res_id', 'in', records.ids),
             ('state', '=', 'pending'),
         ])
         unsent.write({'state': 'skipped', 'message': 'Record deleted before the event was processed.'})
         in_flight = set(self.sudo().search([
+            ('direction', '=', 'outbound'),
             ('model_map_id', '=', model_map.id),
             ('res_id', 'in', records.ids),
             ('state', '=', 'processing'),
@@ -236,7 +244,6 @@ class BinderyEvent(models.Model):
         stuck.write({'state': 'pending', 'message': 'Processing timed out, queued again.'})
         pending = self.search([
             ('state', '=', 'pending'),
-            ('direction', '=', 'outbound'),
             ('create_date', '<', now - timedelta(minutes=age_minutes)),
         ], limit=1000)
         for backend in pending.backend_id.sudo():
@@ -263,8 +270,12 @@ class BinderyEvent(models.Model):
                    SELECT 1 FROM bindery_event p
                     WHERE p.state = 'processing'
                       AND p.backend_id = e.backend_id
-                      AND p.res_model = e.res_model
-                      AND p.res_id = e.res_id
+                      AND (
+                           (e.direction = 'outbound' AND p.direction = 'outbound'
+                            AND p.res_model = e.res_model AND p.res_id = e.res_id)
+                        OR (e.direction = 'inbound' AND p.direction = 'inbound'
+                            AND p.remote_model = e.remote_model AND p.remote_id = e.remote_id)
+                      )
                )
              ORDER BY e.id
                FOR UPDATE OF e SKIP LOCKED
@@ -276,24 +287,68 @@ class BinderyEvent(models.Model):
         return [{
             'id': event.id,
             'backend_code': event.backend_id.code,
+            'direction': event.direction,
             'model_map_id': event.model_map_id.id or None,
             'action': event.action,
-            'res_model': event.res_model,
-            'res_id': event.res_id,
+            'res_model': event.res_model or None,
+            'res_id': event.res_id or None,
             'remote_model': event.remote_model,
             'remote_id': event.remote_id or None,
             'changed_fields': [f for f in (event.changed_fields or '').split(',') if f],
             'attempts': event.attempts,
         } for event in claimed]
 
-    def gate_finish(self, state, message=None, payload=None):
-        self.write({
+    def gate_finish(self, state, message=None, payload=None, record=None):
+        """`record`: {'res_model', 'res_id', 'model_map_id'} the inbound change was applied to."""
+        vals = {
             'state': state,
             'message': message or False,
             'payload': json.dumps(payload, default=str, indent=1) if payload is not None else False,
             'done_date': fields.Datetime.now(),
-        })
+        }
+        allowed = {'res_model', 'res_id', 'model_map_id'}
+        vals.update({key: value for key, value in (record or {}).items() if key in allowed and value})
+        self.write(vals)
         return True
+
+    @api.model
+    def gate_enqueue_inbound(self, backend_code, changes, inbox_ref=None):
+        """Record remote changes as pending inbound events and return their ids.
+
+        A change for a remote record that already has a pending inbound event with the
+        same action is merged into it: the gate reads the current remote state anyway.
+        """
+        backend = self.env['bindery.backend'].search([('code', '=', backend_code)], limit=1)
+        if not backend:
+            raise UserError(f'No active backend with code {backend_code}')
+        event_ids = []
+        for change in changes:
+            domain = [
+                ('backend_id', '=', backend.id),
+                ('direction', '=', 'inbound'),
+                ('state', '=', 'pending'),
+                ('remote_model', '=', change['remote_model']),
+                ('remote_id', '=', str(change['remote_id'])),
+                ('action', '=', change.get('action', 'write')),
+            ]
+            event = self.search(domain, limit=1)
+            if not event:
+                model_map = backend.model_map_ids.filtered(
+                    lambda m: m.active and m.remote_model == change['remote_model']
+                    and m.direction in ('remote_to_odoo', 'both')
+                )[:1]
+                event = self.create({
+                    'backend_id': backend.id,
+                    'direction': 'inbound',
+                    'action': change.get('action', 'write'),
+                    'remote_model': change['remote_model'],
+                    'remote_id': str(change['remote_id']),
+                    'model_map_id': model_map.id or False,
+                    'res_model': model_map.model_name or False,
+                    'inbox_ref': str(inbox_ref) if inbox_ref else False,
+                })
+            event_ids.append(event.id)
+        return event_ids
 
     def gate_retry(self, message=None):
         """Back to pending: the gate failed for a transient reason and the cron will notify again."""

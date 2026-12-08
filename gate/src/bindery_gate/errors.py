@@ -21,3 +21,11 @@ class MissingDependency(RetryLater):
 
 class MappingError(GateError):
     """The configuration cannot map this value. Not retried."""
+
+
+class UnknownBackend(GateError):
+    """No active backend with this code in Odoo. Not retried."""
+
+
+class WebhookRejected(GateError):
+    """The connector refused the webhook: not authentic or malformed. Not retried."""

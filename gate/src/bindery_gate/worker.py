@@ -1,4 +1,7 @@
-"""Celery worker: celery -A bindery_gate.worker worker -l info"""
+"""Celery worker and scheduler:
+
+    celery -A bindery_gate.worker worker -B -l info
+"""
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -7,8 +10,8 @@ from celery import Celery
 
 from .config import get_settings
 from .errors import RetryLater
+from .inbox import Inbox
 from .odoo import OdooRpc, RpcOdooGateway
-from .schemas import InboundChange
 from .service import Gate
 
 settings = get_settings()
@@ -17,6 +20,12 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    beat_schedule={
+        'bindery-sweep-inbox': {
+            'task': 'bindery.sweep_inbox',
+            'schedule': float(settings.inbox_sweep_seconds),
+        },
+    },
 )
 
 
@@ -37,31 +46,38 @@ class RedisLocker:
 
 
 @lru_cache
+def get_inbox() -> Inbox | None:
+    if not settings.database_url:
+        return None
+    inbox = Inbox(settings.database_url)
+    inbox.init_schema()
+    return inbox
+
+
+@lru_cache
 def get_gate() -> Gate:
     return Gate(
         RpcOdooGateway(OdooRpc(settings.odoo)),
         settings,
         locker=RedisLocker(redis.Redis.from_url(settings.redis_url), settings.lock_ttl),
+        inbox=get_inbox(),
+        dispatch_events=lambda event_ids: process_events.delay(event_ids),
+        dispatch_delivery=lambda inbox_id: deliver_inbox.delay(inbox_id),
     )
 
 
-@celery_app.task(name='bindery.outbound')
-def outbound(event_ids: list[int]):
+@celery_app.task(name='bindery.events')
+def process_events(event_ids: list[int]):
     # Transient failures go back to pending in Odoo; its cron notifies them again.
     return {event_id: outcome.state for event_id, outcome in get_gate().handle_events(event_ids).items()}
 
 
-@celery_app.task(name='bindery.inbound', bind=True, max_retries=10)
-def inbound(self, backend_code: str, change: dict):
-    try:
-        return get_gate().handle_change(backend_code, InboundChange(**change)).state
-    except RetryLater as error:
-        raise self.retry(countdown=error.countdown * (self.request.retries + 1)) from error
+@celery_app.task(name='bindery.deliver_inbox')
+def deliver_inbox(inbox_id: int):
+    # Failures stay in the inbox; the sweep retries them.
+    return get_gate().deliver_inbox(inbox_id)
 
 
-class CeleryDispatcher:
-    def outbound(self, event_ids: list[int]) -> None:
-        outbound.delay(event_ids)
-
-    def inbound(self, backend_code: str, change: InboundChange) -> None:
-        inbound.delay(backend_code, change.model_dump())
+@celery_app.task(name='bindery.sweep_inbox')
+def sweep_inbox():
+    return get_gate().sweep_inbox(min_age_seconds=settings.inbox_sweep_seconds)

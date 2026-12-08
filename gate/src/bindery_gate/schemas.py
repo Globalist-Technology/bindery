@@ -67,13 +67,14 @@ class BackendConfig(BaseModel):
 
 
 class Event(BaseModel):
-    """An outbound event as claimed from Odoo (bindery.event)."""
+    """An event as claimed from Odoo (bindery.event). Inbound events have no Odoo record yet."""
     id: int
     backend_code: str
+    direction: Literal['outbound', 'inbound'] = 'outbound'
     model_map_id: int | None
     action: Literal['create', 'write', 'unlink']
-    res_model: str
-    res_id: int
+    res_model: str | None = None
+    res_id: int | None = None
     remote_model: str
     remote_id: str | None = None
     changed_fields: list[str] = []

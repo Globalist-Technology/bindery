@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     odoo: OdooSettings
     tokens: dict[str, SecretStr] = {}
     redis_url: str = 'redis://localhost:6379/0'
+    database_url: str | None = None
+    inbox_retention_days: int = 14
+    inbox_max_bytes: int = 1_000_000
+    inbox_sweep_seconds: int = 60
     connectors: dict[str, dict[str, str]] = {}
     config_ttl: int = 60
     lock_ttl: int = 300

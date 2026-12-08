@@ -10,9 +10,9 @@ part that talks to each external system is a small, swappable **connector**.
 Everything else is shared by every integration: change detection, queuing, retries,
 record pairing, loop prevention, logging.
 
-> Status: foundation. The Odoo module, the gate, the mapping engine and a test
-> connector (`memory`) are done and tested end to end against a real Odoo 17. No
-> production connector is included yet.
+> Status: foundation. The Odoo module, the gate with its inbound inbox, the mapping
+> engine and a test connector (`memory`) are done and tested end to end against a
+> real Odoo 17 and PostgreSQL. No production connector is included yet.
 
 ---
 
@@ -75,7 +75,12 @@ and an administrator can edit it from the Odoo UI.
   APIs, rate limits, webhooks) runs in a separate service that can be restarted,
   scaled or upgraded without touching Odoo.
 - **Odoo is the source of truth for sync state.** Bindings, events and their outcome
-  are Odoo records: visible, searchable, re-queueable from the UI.
+  are Odoo records: visible, searchable, re-queueable from the UI. The gate keeps only
+  a transit buffer for incoming webhooks (the *inbox*), never a second copy of the
+  sync state.
+- **Nothing is acknowledged before it is stored.** An Odoo change is stored in the
+  outbox before the gate hears of it; a webhook is stored in the inbox before the
+  remote system gets its `202`.
 - **Transactional emission.** A change that is rolled back never reaches the remote
   system.
 - **Idempotent processing.** Processing an event twice, or receiving a webhook twice,
@@ -106,12 +111,15 @@ flowchart TB
     subgraph GATE["Bindery gate"]
         direction LR
         API["FastAPI<br/>/v1/events<br/>/v1/backends/{code}/changes<br/>/v1/backends/{code}/webhook"]
+        INBOX[("PostgreSQL inbox<br/>raw webhooks, kept<br/>until delivered to Odoo")]
         REDIS[("Redis<br/>Celery broker<br/>per-record locks")]
-        WORKER["Celery worker"]
+        WORKER["Celery worker<br/>+ beat: inbox sweep"]
         ENGINE["Engine<br/>outbound / inbound<br/>mapping / resolver"]
         REG["Connector registry"]
+        API -- "store first" --> INBOX
         API -- "enqueue task" --> REDIS
         REDIS --> WORKER
+        WORKER -- "deliver" --> INBOX
         WORKER --> ENGINE
         ENGINE --> REG
     end
@@ -137,9 +145,10 @@ flowchart TB
 | Component | Where | Role |
 |---|---|---|
 | `bindery` module | `odoo/bindery` | Configuration UI, change detection, outbox, bindings, the RPC methods the gate calls |
-| API | `gate/src/bindery_gate/api.py` | Receives notifications from Odoo and from remote systems, authenticates them, enqueues work. Never does the work itself |
-| Worker | `gate/src/bindery_gate/worker.py` | Celery tasks `bindery.outbound` and `bindery.inbound`; the Redis lock per record |
-| Service | `gate/src/bindery_gate/service.py` | `Gate`: configuration cache, connector instances, locking, mapping outcomes to event states |
+| API | `gate/src/bindery_gate/api.py` | Receives notifications from Odoo and from remote systems, authenticates them, stores webhooks in the inbox, enqueues work. Never calls Odoo, never does the work itself |
+| Inbox | `gate/src/bindery_gate/inbox.py` | PostgreSQL buffer for inbound changes: raw webhook kept until it is delivered to Odoo as a pending inbound event |
+| Worker | `gate/src/bindery_gate/worker.py` | Celery tasks `bindery.events` (process events, both directions), `bindery.deliver_inbox` and the periodic `bindery.sweep_inbox`; the Redis lock per record |
+| Service | `gate/src/bindery_gate/service.py` | `Gate`: configuration cache, connector instances, inbox reception and delivery, locking, mapping outcomes to event states |
 | Engine | `gate/src/bindery_gate/engine/` | Pure sync logic: `outbound.py`, `inbound.py`, `mapping.py` (converters), `resolver.py` (bindings lookups) |
 | Odoo access | `gate/src/bindery_gate/odoo.py` | `OdooGateway` protocol and its JSON-RPC implementation |
 | Connectors | `gate/src/bindery_gate/connectors/` | `Connector` base class, registry, built-in `memory` connector |
@@ -158,8 +167,9 @@ is what the OCA `connector` framework does. The gate was chosen for these reason
 - **Plain Python for connectors.** They are independent of Odoo's ORM and version and
   can be tested in isolation.
 
-The cost is one more service to run (gate + worker + Redis). The Odoo side stays
-small, and it keeps working (queuing events) while the gate is down.
+The cost is more services to run: gate API, worker, Redis and a small PostgreSQL
+database for the inbox. The Odoo side stays small, and it keeps working (queuing
+events) while the gate is down; the gate keeps accepting webhooks while Odoo is down.
 
 ---
 
@@ -224,6 +234,7 @@ erDiagram
         int attempts
         text payload
         text message
+        char inbox_ref "gate inbox row, inbound only"
     }
 ```
 
@@ -268,13 +279,14 @@ loops (see [§7](#7-reliability-how-the-hard-problems-are-handled)).
 ### `bindery.event`: outbox and audit log in one
 
 Every outbound change is an event, written **in the same database transaction** as
-the change. Inbound changes are logged in the same table with
-`direction = inbound`. Functional users read the result from *Sync → Events*, filter
-the failures and re-queue them with one click.
+the change. Every inbound change becomes an event too (`direction = inbound`), created
+`pending` by the gate when it delivers a row of its inbox, and processed exactly like
+an outbound one. Functional users read the result of both directions from
+*Sync → Events*, filter the failures and re-queue them with one click.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: change committed in Odoo
+    [*] --> pending: Odoo change committed, or inbound change delivered
     pending --> processing: claimed by the gate
     processing --> done: remote updated, binding saved
     processing --> skipped: nothing to do
@@ -312,7 +324,7 @@ sequenceDiagram
     O->>DB: INSERT bindery.event (pending)<br/>or merge into the pending one
     O->>DB: COMMIT
     O-->>A: post-commit: POST /v1/events with event ids
-    A->>W: enqueue bindery.outbound(event_ids)
+    A->>W: enqueue bindery.events(event_ids)
     W->>O: bindery.event.gate_claim(ids)
     O-->>W: events, now in processing
     W->>W: Redis lock on backend, model, id
@@ -371,28 +383,55 @@ Step by step:
 
 ## 5. Remote → Odoo flow
 
+An inbound change goes through two stages. First it is **received**: stored in the
+gate's PostgreSQL inbox and turned into a pending event in Odoo. Then it is
+**processed**: claimed and applied exactly like an outbound event. The two stages are
+decoupled, so a webhook is safe as soon as the remote system gets its `202`, even if
+Redis restarts or Odoo is down for hours.
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant R as Remote system
     participant A as Gate API
+    participant I as Inbox (PostgreSQL)
     participant C as Connector
     participant W as Worker
     participant O as Odoo (bindery)
 
     R->>A: POST /v1/backends/{code}/webhook (native payload)
-    A->>C: parse_webhook(headers, body)
-    Note over C: verifies signature or secret,<br/>ValueError means HTTP 401
-    C-->>A: list of InboundChange(remote_model, remote_id, action)
-    A->>W: enqueue bindery.inbound per change
+    A->>I: INSERT raw headers and body (received)
+    alt configuration of the backend already cached
+        A->>C: parse_webhook(headers, body)
+        Note over C: verifies signature or secret
+        alt not authentic or malformed
+            A->>I: mark rejected
+            A-->>R: 401, and the flow stops here
+        else authentic
+            A->>I: store parsed changes (parsed)
+            A-->>R: 202 Accepted
+        end
+    else configuration not loaded yet
+        A-->>R: 202 Accepted (the worker authenticates it)
+    end
+    A->>W: enqueue bindery.deliver_inbox(row)
+    W->>I: lock the row (FOR UPDATE SKIP LOCKED)
+    opt not parsed yet
+        W->>C: parse_webhook(headers, body)
+    end
+    W->>O: bindery.event.gate_enqueue_inbound(code, changes, row)
+    Note over O: one pending inbound event per remote record,<br/>duplicates merged into the pending one
+    O-->>W: event ids
+    W->>I: mark delivered (event ids)
+    W->>W: enqueue bindery.events(event ids)
+    W->>O: gate_claim(event ids)
     W->>W: Redis lock on backend, remote model, remote id
-    W->>O: find binding by remote id
     W->>C: get(remote_model, remote_id)
     C->>R: API call
     R-->>C: current remote record
     W->>W: hash of the inbound fields
     alt binding exists and remote_hash unchanged
-        W->>O: log inbound event (skipped: no change or echo)
+        W->>O: gate_finish(skipped: no change or echo)
     else binding exists
         W->>O: write(values) with context bindery_skip=code
     else no binding, one Odoo record matches the key fields
@@ -401,16 +440,30 @@ sequenceDiagram
         W->>O: create(values) with context bindery_skip=code
     end
     W->>O: save binding (remote_hash)
-    W->>O: log inbound event (done)
+    W->>O: gate_finish(done, record)
 ```
 
 Details:
 
-- **Two entry points.** `/v1/backends/{code}/webhook` receives the remote system's
-  native webhook; the connector authenticates and parses it.
+- **Two entry points, one path.** `/v1/backends/{code}/webhook` receives the remote
+  system's native webhook; the connector authenticates and parses it.
   `/v1/backends/{code}/changes` is a generic, token-protected endpoint that accepts
   a list of `{remote_model, remote_id, action}`. Use it from a poller, a script or a
-  system that cannot sign its webhooks.
+  system that cannot sign its webhooks. Both are stored in the inbox first.
+- **The API never calls Odoo.** It must answer fast and keep working while Odoo is
+  down. If the backend's configuration is already cached in the gate, the webhook is
+  authenticated on the spot and a forged one gets `401`. Otherwise (first webhook
+  after a restart, for example) it is stored as `received` and the worker
+  authenticates it; a forged one is then marked `rejected` instead of being answered
+  with `401`.
+- **Delivery is retried without limit.** If Odoo is unreachable, the row stays in the
+  inbox with its error and number of attempts. The periodic sweep (Celery beat,
+  every `BINDERY_INBOX_SWEEP_SECONDS`) retries rows older than that interval. Only an
+  unauthentic or malformed payload, or an unknown backend code, ends as `rejected`.
+- **Duplicates collapse in Odoo.** `gate_enqueue_inbound` reuses the pending inbound
+  event of the same remote record and action instead of creating another one. A burst
+  of webhooks for one record is processed once. A redelivered inbox row is harmless
+  for the same reason.
 - **The webhook is only a hint.** The worker always re-reads the current remote
   record. Webhooks arriving out of order or duplicated are therefore harmless:
   they all converge to the latest state.
@@ -418,8 +471,33 @@ Details:
   `base.write` emits no event towards *the same* backend. Other backends still
   receive the change. A record coming from system A is therefore still propagated
   to system B: Odoo works as a hub.
+- **The Odoo event records which record was touched.** An inbound event is created
+  without an Odoo record; `gate_finish` fills in `res_model`, `res_id` and the model
+  map once the change is applied, and `inbox_ref` points back to the inbox row.
 - **Remote deletions are logged, not applied.** Deleting Odoo records from outside
   is a business decision; see [§14](#14-current-limitations-and-roadmap).
+
+### The inbox
+
+One table, `bindery_inbox`, created by the gate at start-up:
+
+| Column | Content |
+|---|---|
+| `backend_code`, `source` | backend, and `webhook` or `api` |
+| `received_at` | arrival time |
+| `headers`, `body` | the request as received (cookies dropped), so the connector can authenticate it later |
+| `changes` | the parsed changes, once known |
+| `state` | `received` → `parsed` → `delivered`, or `rejected` |
+| `attempts`, `last_error`, `last_attempt_at` | delivery attempts |
+| `delivered_at`, `odoo_event_ids` | the Odoo events it became |
+
+Delivered and rejected rows are deleted after `BINDERY_INBOX_RETENTION_DAYS` (default
+14). Until then they are the raw record of what each remote system actually sent,
+which is what you need to debug a connector.
+
+The inbox is a transit area, not a second source of truth. It knows nothing of
+bindings or outcomes: those are in Odoo. Losing the gate database loses only
+webhooks not yet delivered.
 
 ---
 
@@ -480,6 +558,14 @@ the event exists even when the gate is unreachable. The notification is sent onl
 after commit (`cr.postcommit`) and carries ids only. The gate then *pulls* the
 current state of the record, so it never acts on stale data.
 
+### Inbound durability: the inbox
+
+The outbox protects changes made in Odoo. The inbox protects changes made elsewhere.
+A webhook is written to PostgreSQL before the gate answers `202`. If the write fails,
+the gate answers `503` and the remote system is expected to retry. Once stored, the
+change survives a Redis restart, a worker crash or an Odoo outage, and the sweep
+delivers it when Odoo is back. See [§5](#the-inbox).
+
 ### Delivery: at least once, processing exactly once
 
 Notifications can be lost or duplicated, and both are harmless:
@@ -537,7 +623,7 @@ sequenceDiagram
     R-->>G: webhook: record changed
     G->>R: get(record)
     G->>G: hash of inbound fields = H1' (same as stored)
-    G->>O: log inbound event as skipped, nothing written
+    G->>O: inbound event finished as skipped, nothing written
 ```
 
 If a remote system normalises values (a reformatted phone number, for example), the
@@ -562,8 +648,9 @@ email or VAT number.
 | `MappingError` | the configuration cannot convert a value | `failed` immediately, message on the event |
 | anything else | bug or unexpected remote answer | `failed`, exception type and message on the event |
 
-Inbound changes have no outbox row before processing. They are retried by Celery
-with a growing countdown, up to 10 times.
+Inbound events follow the same rules once they are in Odoo. Before that, a failed
+delivery of an inbox row is retried by the sweep without limit; only a payload the
+connector rejects, or an unknown backend code, is set aside as `rejected`.
 
 ---
 
@@ -701,16 +788,16 @@ without restarts.
 | Method and path | Auth | Body | Purpose |
 |---|---|---|---|
 | `GET /health` | none | | Liveness probe |
-| `POST /v1/events` | Bearer token | `{"event_ids": [1, 2]}` | Odoo notifies new outbound events. Returns `202 {"queued": n}` |
-| `POST /v1/backends/{code}/changes` | Bearer token | `[{"remote_model": "Contacts", "remote_id": "42", "action": "write"}]` | Generic inbound entry (pollers, scripts). `action` ∈ `create`, `write`, `unlink` |
-| `POST /v1/backends/{code}/webhook` | done by the connector | native payload of the remote system | Remote system's own webhook. `401` if the connector rejects it |
+| `POST /v1/events` | Bearer token | `{"event_ids": [1, 2]}` | Odoo notifies pending events (both directions). Returns `202 {"queued": n}` |
+| `POST /v1/backends/{code}/changes` | Bearer token | `[{"remote_model": "Contacts", "remote_id": "42", "action": "write"}]` | Generic inbound entry (pollers, scripts). `action` ∈ `create`, `write`, `unlink`. Returns `202 {"inbox_id", "queued"}` |
+| `POST /v1/backends/{code}/webhook` | done by the connector | native payload of the remote system | Remote system's own webhook. Returns `202 {"inbox_id", "state", "queued"}`; `401` if rejected on the spot; `413` above `BINDERY_INBOX_MAX_BYTES`; `503` if the inbox cannot store it |
 
 Bearer tokens are configured as `BINDERY_TOKENS__<NAME>=<token>`. Several names can
 coexist, one per caller, so a token can be rotated without downtime. Tokens are
 compared in constant time.
 
-The endpoints only validate and enqueue, and answer in milliseconds. All the work
-happens in the worker.
+The endpoints only validate, store and enqueue, and answer in milliseconds. They never
+call Odoo. All the work happens in the worker.
 
 ### Odoo RPC methods used by the gate
 
@@ -718,7 +805,8 @@ happens in the worker.
 |---|---|---|
 | `bindery.backend` | `gate_config()` | Full configuration of a backend: model maps and field maps |
 | `bindery.event` | `gate_claim()` | Atomically move pending events to processing and return them |
-| `bindery.event` | `gate_finish(state, message, payload)` | Close an event |
+| `bindery.event` | `gate_enqueue_inbound(code, changes, inbox_ref)` | Turn delivered inbox changes into pending inbound events, merging duplicates |
+| `bindery.event` | `gate_finish(state, message, payload, record)` | Close an event; for inbound events `record` gives the Odoo record that was touched |
 | `bindery.event` | `gate_retry(message)` | Send an event back to pending |
 | `bindery.binding` | `search_read` / `create` / `write` | Bindings |
 | any mapped model | `read` / `search` / `create` / `write` | Business records, with `bindery_skip` in the context on writes |
@@ -738,7 +826,8 @@ odoo-bin -d <db> -i bindery
 
 ### Gate
 
-Requirements: Python ≥ 3.12, Redis.
+Requirements: Python ≥ 3.12, Redis, PostgreSQL (any recent version; a small
+dedicated database, the gate creates its table on start-up).
 
 ```sh
 cd gate
@@ -760,13 +849,24 @@ cp .env.example .env        # then fill it in
 | `BINDERY_CONNECTORS__<CODE>__<KEY>` | connector settings and secrets, per backend code |
 | `BINDERY_CONFIG_TTL` | seconds the backend configuration is cached (default 60) |
 | `BINDERY_LOCK_TTL` | seconds a per-record lock lives at most (default 300) |
+| `BINDERY_DATABASE_URL` | PostgreSQL DSN of the inbox, e.g. `postgresql://bindery:…@localhost/bindery_gate` |
+| `BINDERY_INBOX_RETENTION_DAYS` | days delivered and rejected rows are kept (default 14) |
+| `BINDERY_INBOX_MAX_BYTES` | largest webhook body accepted (default 1 000 000) |
+| `BINDERY_INBOX_SWEEP_SECONDS` | period of the inbox sweep, and minimum age of a row it retries (default 60) |
 
 Run the two processes:
 
 ```sh
 .venv/bin/uvicorn bindery_gate.api:app --host 0.0.0.0 --port 8000
-.venv/bin/celery -A bindery_gate.worker worker -l info
+.venv/bin/celery -A bindery_gate.worker worker -B -l info
 ```
+
+`-B` embeds the Celery beat scheduler that runs the inbox sweep. With several
+workers, run beat once, as its own process (`celery -A bindery_gate.worker beat`),
+and start the workers without `-B`.
+
+The inbox stores webhook headers and bodies as received. Some remote systems put a
+shared secret in a header, so treat the gate database as sensitive.
 
 Put the API behind HTTPS (a reverse proxy) when Odoo or the remote systems reach it
 over the internet.
@@ -776,7 +876,9 @@ over the internet.
 ## 12. Testing
 
 ```sh
-# gate: engine, mapping, API, with an in-memory fake of Odoo
+# gate: engine, mapping, inbox, API, with an in-memory fake of Odoo
+# the PostgreSQL tests use BINDERY_TEST_DATABASE_URL (default postgresql:///bindery_gate_test,
+# created if missing) and are skipped when PostgreSQL is not reachable
 cd gate && .venv/bin/pytest -q
 
 # Odoo module: event emission, filtering, coalescing, claiming
@@ -786,15 +888,19 @@ odoo-bin --addons-path=<odoo>/addons,<repo>/odoo -d <throwaway_db> \
 
 | Suite | What it covers |
 |---|---|
-| `odoo/bindery/tests/test_bindery_event.py` | create emits one event; domain filter; writes coalesce; untouched fields ignored; trigger fields; skip context per backend; unlink of bound and unbound records; inactive backend; exclusive claim; `gate_config` |
+| `odoo/bindery/tests/test_bindery_event.py` | create emits one event; domain filter; writes coalesce; untouched fields ignored; trigger fields; skip context per backend; unlink of bound and unbound records; inactive backend; exclusive claim; `gate_config`; inbound events: duplicates merged, unknown backend, claim waits for the same remote record, record filled in on finish |
 | `gate/tests/test_mapping.py` | every converter in both directions, nested paths, missing dependency, unknown selection value, partial payloads, hash stability |
 | `gate/tests/test_outbound.py` | create then update; unchanged record skipped; pairing by key; missing parent retried then succeeding; giving up after max attempts; mapping error; unlink; single claim |
-| `gate/tests/test_inbound.py` | creation in Odoo with skip context; echo ignored; remote change written; pairing by key; remote deletion only logged |
-| `gate/tests/test_api.py` | token check, dispatch of events, webhook through the connector |
+| `gate/tests/test_inbound.py` | creation in Odoo with skip context; echo ignored; remote change written; pairing by key; remote deletion only logged; webhook kept while Odoo is down and delivered by the sweep; rejection on the spot or later; unknown backend; duplicates merged; cookies not stored |
+| `gate/tests/test_inbox_postgres.py` | the real PostgreSQL inbox: storage of raw bytes, delivery, failed attempts, rollback on crash, exclusive claim across connections, due rows, purge, a gate surviving an Odoo outage |
+| `gate/tests/test_odoo_gateway.py` | the JSON-RPC gateway: Odoo's `False` for empty fields, skip context on writes |
+| `gate/tests/test_api.py` | token check, dispatch of events, webhook stored and delivered, `401` and `413`, changes endpoint |
 
 The engine talks to Odoo only through the `OdooGateway` protocol, so
-`gate/tests/fakes.py` provides an in-memory Odoo. The same scenarios have also been
-run end to end against a real Odoo 17 over JSON-RPC, with the `memory` connector.
+`gate/tests/fakes.py` provides an in-memory Odoo and an in-memory inbox. The same
+scenarios have also been run end to end against a real Odoo 17 over JSON-RPC, a real
+PostgreSQL inbox and the `memory` connector, including an Odoo outage during
+delivery.
 
 ---
 
@@ -849,6 +955,12 @@ Known limitations, by design for now:
 - **One inbound model map per remote model.** If several model maps share the same
   `remote_model` inbound, the first one is used. Routing by a remote discriminator
   field would lift this.
+- **Webhooks are stored before they are authenticated** when the gate has not yet
+  loaded the backend's configuration (typically right after a restart). They are
+  size-limited, rejected by the worker and purged after the retention period, but
+  rate limiting belongs to the reverse proxy in front of the gate.
+- **No schema migration tool for the inbox.** The gate creates its single table with
+  `CREATE TABLE IF NOT EXISTS`; a future change of that table will need a migration.
 - **One RPC per binding lookup.** The resolver does not batch yet. That is fine for
   event-driven traffic but slow for bulk loads.
 - **No bulk initial load or reconciliation command yet.** Today existing records are
@@ -865,7 +977,8 @@ Roadmap:
    dry run.
 3. Batched resolver and batched reads.
 4. Per-field master side; configurable handling of remote deletions.
-5. `docker-compose` for API + worker + Redis; metrics (events per state, latency).
+5. `docker-compose` for API + worker + Redis + PostgreSQL; metrics (events per state,
+   inbox backlog, latency).
 6. Ports to Odoo 16 and 18.
 
 ---
@@ -894,12 +1007,13 @@ bindery/
     ├── .env.example
     ├── src/bindery_gate/
     │   ├── api.py                        FastAPI endpoints
-    │   ├── worker.py                     Celery tasks, Redis lock
+    │   ├── worker.py                     Celery tasks, beat schedule, Redis lock
     │   ├── service.py                    Gate: config cache, connectors, outcomes
     │   ├── config.py                     settings from environment
     │   ├── odoo.py                       OdooGateway protocol + JSON-RPC client
     │   ├── schemas.py                    configuration, events, bindings, changes
-    │   ├── errors.py                     RetryLater, MissingDependency, MappingError
+    │   ├── inbox.py                      PostgreSQL inbox for inbound changes
+    │   ├── errors.py                     RetryLater, MissingDependency, MappingError, ...
     │   ├── engine/
     │   │   ├── outbound.py               Odoo → remote
     │   │   ├── inbound.py                remote → Odoo
@@ -909,7 +1023,7 @@ bindery/
     │       ├── base.py                   Connector contract
     │       ├── registry.py               @register_connector
     │       └── memory.py                 in-memory connector for tests
-    └── tests/                            pytest suites + in-memory fake Odoo
+    └── tests/                            pytest suites, in-memory fakes, PostgreSQL inbox tests
 ```
 
 ---

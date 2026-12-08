@@ -1,3 +1,4 @@
+from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
 
@@ -136,3 +137,43 @@ class TestBinderyEvent(TransactionCase):
         self.assertEqual(config['code'], 'test')
         field_maps = config['model_maps'][0]['field_maps']
         self.assertEqual([f['field'] for f in field_maps], ['name', 'email'])
+
+    # --- inbound events, created by the gate from its inbox
+
+    def test_enqueue_inbound_merges_duplicates(self):
+        self.model_map.direction = 'both'
+        change = {'remote_model': 'Contacts', 'remote_id': 'R-9', 'action': 'write'}
+        first = self.Event.gate_enqueue_inbound('test', [change], inbox_ref=1)
+        second = self.Event.gate_enqueue_inbound('test', [change, dict(change, remote_id='R-10')], inbox_ref=2)
+        self.assertEqual(second[0], first[0])
+        self.assertNotEqual(second[1], first[0])
+        event = self.Event.browse(first[0])
+        self.assertEqual(
+            (event.direction, event.state, event.model_map_id, event.res_model, event.inbox_ref),
+            ('inbound', 'pending', self.model_map, 'res.partner', '1'),
+        )
+
+    def test_enqueue_inbound_unknown_backend(self):
+        with self.assertRaises(UserError):
+            self.Event.gate_enqueue_inbound('nope', [{'remote_model': 'Contacts', 'remote_id': '1'}])
+
+    def test_inbound_claim_waits_for_same_remote_record(self):
+        change = {'remote_model': 'Contacts', 'remote_id': 'R-9', 'action': 'write'}
+        first = self.Event.browse(self.Event.gate_enqueue_inbound('test', [change]))
+        claimed = first.gate_claim()
+        self.assertEqual(claimed[0]['direction'], 'inbound')
+        self.assertIsNone(claimed[0]['res_id'])
+        # a new change for the same remote record arrives while the first is processing
+        second = self.Event.browse(self.Event.gate_enqueue_inbound('test', [change]))
+        self.assertNotEqual(second, first)
+        self.assertEqual(second.gate_claim(), [])
+        first.gate_finish('done')
+        self.assertEqual(len(second.gate_claim()), 1)
+
+    def test_finish_records_the_odoo_record_of_inbound_events(self):
+        partner = self._company()
+        event = self.Event.browse(self.Event.gate_enqueue_inbound(
+            'test', [{'remote_model': 'Contacts', 'remote_id': 'R-1'}],
+        ))
+        event.gate_finish('done', record={'res_model': 'res.partner', 'res_id': partner.id, 'state': 'hacked'})
+        self.assertEqual((event.state, event.res_id), ('done', partner.id))

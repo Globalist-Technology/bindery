@@ -1,4 +1,4 @@
-"""Remote -> Odoo: one change notified by the remote system."""
+"""Remote -> Odoo: one inbound event, i.e. one change of one remote record."""
 from ..connectors import Connector
 from ..odoo import OdooGateway
 from ..schemas import BackendConfig, Binding, InboundChange, ModelMap
@@ -7,24 +7,17 @@ from .outbound import Outcome
 from .resolver import OdooResolver
 
 
-def process_change(change: InboundChange, config: BackendConfig, odoo: OdooGateway, connector: Connector) -> Outcome:
+def process_change(
+    change: InboundChange, config: BackendConfig, odoo: OdooGateway, connector: Connector,
+) -> tuple[Outcome, dict]:
+    """Returns the outcome and the Odoo record it concerns ({} if none)."""
     model_maps = config.inbound_maps(change.remote_model)
     if not model_maps:
-        return Outcome('skipped', f'{change.remote_model} has no inbound model map.')
+        return Outcome('skipped', f'{change.remote_model} has no inbound model map.'), {}
     model_map = model_maps[0]
     outcome, res_id = _apply(change, model_map, config, odoo, connector)
-    odoo.log_inbound(config.code, {
-        'model_map_id': model_map.id,
-        'action': change.action,
-        'res_model': model_map.model,
-        'res_id': res_id or False,
-        'remote_model': change.remote_model,
-        'remote_id': change.remote_id,
-        'state': outcome.state,
-        'message': outcome.message or False,
-        'payload': _json(outcome.payload),
-    })
-    return outcome
+    record = {'res_model': model_map.model, 'res_id': res_id, 'model_map_id': model_map.id}
+    return outcome, record
 
 
 def _apply(change, model_map: ModelMap, config, odoo, connector) -> tuple[Outcome, int | None]:
@@ -70,8 +63,3 @@ def _match_by_key(model_map: ModelMap, values: dict, odoo: OdooGateway) -> int |
         return None
     ids = odoo.search_ids(model_map.model, [(key, '=', values[key]) for key in keys], limit=2)
     return ids[0] if len(ids) == 1 else None
-
-
-def _json(payload):
-    import json
-    return json.dumps(payload, default=str, indent=1) if payload is not None else False

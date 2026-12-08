@@ -6,7 +6,7 @@ from typing import Any, Protocol
 import httpx
 
 from .config import OdooSettings
-from .errors import GateError, RetryLater
+from .errors import GateError, RetryLater, UnknownBackend
 from .schemas import BackendConfig, Binding, Event
 
 BINDING_FIELDS = ['res_model', 'res_id', 'remote_model', 'remote_id', 'odoo_hash', 'remote_hash']
@@ -15,9 +15,11 @@ BINDING_FIELDS = ['res_model', 'res_id', 'remote_model', 'remote_id', 'odoo_hash
 class OdooGateway(Protocol):
     def backend_config(self, code: str) -> BackendConfig: ...
     def claim_events(self, event_ids: list[int]) -> list[Event]: ...
-    def finish_event(self, event_id: int, state: str, message: str | None = None, payload: Any = None) -> None: ...
+    def finish_event(
+        self, event_id: int, state: str, message: str | None = None, payload: Any = None, record: dict | None = None,
+    ) -> None: ...
     def retry_event(self, event_id: int, message: str) -> None: ...
-    def log_inbound(self, backend: str, values: dict) -> None: ...
+    def enqueue_inbound(self, backend: str, changes: list[dict], inbox_ref: int | None = None) -> list[int]: ...
     def read(self, model: str, res_id: int, fields: list[str]) -> dict | None: ...
     def search_ids(self, model: str, domain: list, limit: int = 0) -> list[int]: ...
     def create(self, model: str, values: dict, skip_backend: str) -> int: ...
@@ -86,7 +88,7 @@ class RpcOdooGateway:
         if code not in self._backend_ids:
             ids = self.rpc.execute('bindery.backend', 'search', [('code', '=', code)], limit=1)
             if not ids:
-                raise GateError(f'No active backend with code {code} in Odoo')
+                raise UnknownBackend(f'No active backend with code {code} in Odoo')
             self._backend_ids[code] = ids[0]
         return self._backend_ids[code]
 
@@ -96,14 +98,15 @@ class RpcOdooGateway:
     def claim_events(self, event_ids: list[int]) -> list[Event]:
         return [Event(**row) for row in self.rpc.execute('bindery.event', 'gate_claim', event_ids)]
 
-    def finish_event(self, event_id, state, message=None, payload=None):
-        self.rpc.execute('bindery.event', 'gate_finish', [event_id], state, message, payload)
+    def finish_event(self, event_id, state, message=None, payload=None, record=None):
+        self.rpc.execute('bindery.event', 'gate_finish', [event_id], state, message, payload, record)
 
     def retry_event(self, event_id, message):
         self.rpc.execute('bindery.event', 'gate_retry', [event_id], message)
 
-    def log_inbound(self, backend, values):
-        self.rpc.execute('bindery.event', 'create', dict(values, backend_id=self._backend_id(backend), direction='inbound'))
+    def enqueue_inbound(self, backend, changes, inbox_ref=None):
+        self._backend_id(backend)  # UnknownBackend before anything is written
+        return self.rpc.execute('bindery.event', 'gate_enqueue_inbound', backend, changes, inbox_ref)
 
     def read(self, model, res_id, fields):
         rows = self.rpc.execute(model, 'read', [res_id], fields, context={'active_test': False})
@@ -122,7 +125,7 @@ class RpcOdooGateway:
         domain = [('backend_id', '=', self._backend_id(backend))]
         domain += [(key, '=', value) for key, value in criteria.items()]
         rows = self.rpc.execute('bindery.binding', 'search_read', domain, ['id'] + BINDING_FIELDS, limit=1)
-        return Binding(**rows[0]) if rows else None
+        return Binding(**_none_for_false(rows[0])) if rows else None
 
     def save_binding(self, backend, binding):
         values = binding.model_dump(exclude={'id'})
@@ -133,6 +136,11 @@ class RpcOdooGateway:
         values['backend_id'] = self._backend_id(backend)
         binding.id = self.rpc.execute('bindery.binding', 'create', values)
         return binding
+
+
+def _none_for_false(row: dict) -> dict:
+    """Odoo returns False for empty non-boolean fields."""
+    return {key: (None if value is False else value) for key, value in row.items()}
 
 
 def _now() -> str:

@@ -1,4 +1,5 @@
 import itertools
+from contextlib import contextmanager
 
 from bindery_gate.config import OdooSettings, Settings
 from bindery_gate.schemas import BackendConfig, Binding, Event
@@ -22,7 +23,7 @@ class FakeOdoo:
         self.records: dict[str, dict[int, dict]] = {}
         self.bindings: list[Binding] = []
         self.events: dict[int, dict] = {}
-        self.inbound_log: list[dict] = []
+        self.down = False  # simulate an unreachable Odoo
         self.writes: list[tuple] = []
         self._ids = itertools.count(100)
 
@@ -32,17 +33,31 @@ class FakeOdoo:
         self.records.setdefault(model, {})[res_id] = dict(values)
         return res_id
 
-    def add_event(self, model_map_id, action, res_model, res_id, remote_model, remote_id=None, attempts=0) -> int:
+    def add_event(self, model_map_id, action, res_model, res_id, remote_model, remote_id=None, attempts=0,
+                  direction='outbound') -> int:
         event_id = next(self._ids)
         self.events[event_id] = dict(
-            id=event_id, backend_code=self.config.code, model_map_id=model_map_id, action=action,
-            res_model=res_model, res_id=res_id, remote_model=remote_model, remote_id=remote_id,
+            id=event_id, backend_code=self.config.code, direction=direction, model_map_id=model_map_id,
+            action=action, res_model=res_model, res_id=res_id, remote_model=remote_model, remote_id=remote_id,
             attempts=attempts, state='pending',
         )
         return event_id
 
+    def inbound_events(self, remote_id=None):
+        return [e for e in self.events.values()
+                if e['direction'] == 'inbound' and (remote_id is None or e['remote_id'] == remote_id)]
+
+    def _check_up(self):
+        if self.down:
+            from bindery_gate.errors import RetryLater
+            raise RetryLater('Odoo unreachable')
+
     # OdooGateway
     def backend_config(self, code):
+        self._check_up()
+        if code != self.config.code:
+            from bindery_gate.errors import UnknownBackend
+            raise UnknownBackend(code)
         return self.config
 
     def claim_events(self, event_ids):
@@ -55,14 +70,30 @@ class FakeOdoo:
                 claimed.append(Event(**{k: v for k, v in event.items() if k != 'state'}))
         return claimed
 
-    def finish_event(self, event_id, state, message=None, payload=None):
+    def finish_event(self, event_id, state, message=None, payload=None, record=None):
         self.events[event_id].update(state=state, message=message, payload=payload)
+        self.events[event_id].update({k: v for k, v in (record or {}).items() if v})
 
     def retry_event(self, event_id, message):
         self.events[event_id].update(state='pending', message=message)
 
-    def log_inbound(self, backend, values):
-        self.inbound_log.append(values)
+    def enqueue_inbound(self, backend, changes, inbox_ref=None):
+        self._check_up()
+        if backend != self.config.code:
+            from bindery_gate.errors import UnknownBackend
+            raise UnknownBackend(backend)
+        ids = []
+        for change in changes:
+            pending = next((e for e in self.inbound_events(change['remote_id'])
+                            if e['state'] == 'pending' and e['action'] == change['action']
+                            and e['remote_model'] == change['remote_model']), None)
+            if pending is None:
+                event_id = self.add_event(None, change['action'], None, None, change['remote_model'],
+                                          change['remote_id'], direction='inbound')
+                self.events[event_id]['inbox_ref'] = inbox_ref
+                pending = self.events[event_id]
+            ids.append(pending['id'])
+        return ids
 
     def read(self, model, res_id, fields):
         record = self.records.get(model, {}).get(res_id)
@@ -98,3 +129,63 @@ class FakeOdoo:
             binding.id = next(self._ids)
             self.bindings.append(binding.model_copy())
         return binding
+
+
+class _MemoryRow:
+    def __init__(self, data):
+        self._data = data
+        self.id = data['id']
+        self.backend_code = data['backend_code']
+        self.headers = data['headers']
+        self.body = data['body']
+        self.changes = data['changes']
+
+    def save_changes(self, changes):
+        self.changes = changes
+        self._data.update(changes=changes, state='parsed')
+
+    def deliver(self, event_ids):
+        self._data.update(state='delivered', odoo_event_ids=event_ids, last_error=None)
+        self._data['attempts'] += 1
+
+    def reject(self, error):
+        self._data.update(state='rejected', last_error=error)
+        self._data['attempts'] += 1
+
+    def fail(self, error):
+        self._data.update(last_error=error)
+        self._data['attempts'] += 1
+
+
+class MemoryInbox:
+    """In-memory stand-in for the PostgreSQL inbox."""
+
+    def __init__(self):
+        self.rows: dict[int, dict] = {}
+        self._ids = itertools.count(1)
+
+    def add(self, backend_code, source, headers, body, changes=None):
+        inbox_id = next(self._ids)
+        self.rows[inbox_id] = dict(
+            id=inbox_id, backend_code=backend_code, source=source, headers=headers, body=body,
+            changes=changes, state='parsed' if changes is not None else 'received',
+            attempts=0, last_error=None, odoo_event_ids=None,
+        )
+        return inbox_id
+
+    def save_changes(self, inbox_id, changes):
+        self.rows[inbox_id].update(changes=changes, state='parsed')
+
+    def reject(self, inbox_id, error):
+        self.rows[inbox_id].update(state='rejected', last_error=error)
+
+    @contextmanager
+    def claim(self, inbox_id):
+        data = self.rows.get(inbox_id)
+        yield _MemoryRow(data) if data and data['state'] in ('received', 'parsed') else None
+
+    def due(self, min_age_seconds, limit):
+        return [i for i, r in self.rows.items() if r['state'] in ('received', 'parsed')][:limit]
+
+    def purge(self, retention_days):
+        return 0

@@ -43,6 +43,7 @@
                             <field name="remote_model"/>
                             <field name="remote_id"/>
                             <field name="attempts"/>
+                            <field name="inbox_ref" invisible="direction != 'inbound'"/>
                         </group>
                         <group>
                             <field name="create_date"/>
